@@ -66,7 +66,7 @@ struct LinkPanel:View {
                     }.textFieldStyle(.roundedBorder)
                     Button("Вернуть адрес по умолчанию"){address="192.168.0.10";port="35000"}.font(.caption)
                 } else if channel==1 {
-                    Text("Выбери совместимый BLE-сканер. Bluetooth Classic с PIN требует моста.").font(.subheadline)
+                    Text("Включи Bluetooth. Выбери только свой адаптер. Сначала проверим канал BLE без команд ELM. Для Bluetooth Classic нужен мост Android.").font(.subheadline)
                 } else {
                     Text("Открой NX Bridge на Android в той же доверенной сети Wi-Fi.").font(.subheadline)
                     TextField("IPv4 Samsung",text:$relay).keyboardType(.numbersAndPunctuation).textFieldStyle(.roundedBorder).focused($typing)
@@ -78,8 +78,16 @@ struct LinkPanel:View {
                       systemImage:r.active ? "stop.circle" : channel==0 ? "wifi" : "antenna.radiowaves.left.and.right")
                 .frame(maxWidth:.infinity)
             }.buttonStyle(.borderedProminent).controlSize(.large)
+            if let profile=r.bleProfile {
+                VStack(alignment:.leading,spacing:10) {
+                    Text(profile).font(.headline)
+                    Text("Проверь, что это твой ELM327. Найденный сервис не подтверждает модель адаптера. Для проверки только связи нажми «Отключиться».").font(.subheadline)
+                    Button("Начать опрос ЭБУ на стоянке"){r.confirmBLE()}
+                        .buttonStyle(.bordered)
+                }
+            }
             ForEach(r.devices,id:\.identifier){ p in
-                Button((p.name ?? "BLE")+" · "+String(p.identifier.uuidString.suffix(4))){r.pair(p)}
+                Button(r.bleTitle(p)){r.pair(p)}
             }
         }
         .toolbar {ToolbarItemGroup(placement:.keyboard){Spacer();Button("Готово"){typing=false}}}

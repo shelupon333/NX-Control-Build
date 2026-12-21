@@ -498,3 +498,15 @@ do {
     precondition(FirstConnectionGuard.sessionLimit==120 && FirstConnectionGuard.minimumInterval==1)
     print("First connection exact allowlist passed")
 }
+
+do {
+    precondition(BLEUART.ffe.match([("FFE1",true,true)]) != nil)
+    precondition(BLEUART.ffe.match([("FFE1",true,false)]) == nil)
+    precondition(BLEUART.ffe.match([("FFE1",true,true),("FFE1",true,true)]) == nil)
+    precondition(BLEUART.fff.match([("FFF1",false,true),("FFF2",true,false)])?.0 == 1)
+    precondition(BLEUART.fff.match([("FFF2",false,true),("FFF1",true,false)]) == nil)
+    let pair=BLEUART.nordic.ports
+    precondition(BLEUART.nordic.match([(pair.0,true,false),(pair.1,false,true)]) != nil)
+    precondition(BLEUART(rawValue:"1234") == nil)
+    print("BLE profile checks passed")
+}

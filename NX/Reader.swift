@@ -226,7 +226,15 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
     private var capabilities=Set<Int>()
     private var index=0,misses=0
     private var can=false,wantCodes=false
-    private let nordic="6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+    private var bleServices=[CBService]()
+    private var inspecting:CBService?
+    private var bleNames=[UUID:String]()
+    private var bleAuthorized=false
+    private var bleStarted=false
+    @Published private(set) var bleProfile:String?
+    func bleTitle(_ device:CBPeripheral)->String {
+        (bleNames[device.identifier] ?? "Без имени")+" · "+String(device.identifier.uuidString.suffix(4))
+    }
     func stop(_ message:String="Отключено",cause:LabStop?=nil){
         if let finalReport=makeReport(ended:true){
             lastReport=finalReport
@@ -261,6 +269,7 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
             if let p=peripheral {c.cancelPeripheralConnection(p)}
         }
         central?.delegate=nil;central=nil;peripheral?.delegate=nil;peripheral=nil
+        bleServices=[];inspecting=nil;bleNames=[:];bleProfile=nil;bleAuthorized=false;bleStarted=false
         tx=nil;rx=nil;devices=[];data=[:];active=false;ready=false
         wantCodes=false;pending="";parser=Prompt();sensors=[];status=message
     }
@@ -364,9 +373,14 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
         }
     }
     func centralManager(_ c:CBCentralManager,didDiscover p:CBPeripheral,advertisementData:[String:Any],rssi RSSI:NSNumber){
-        guard c===central,peripheral==nil,devices.count<64,p.name != nil,!devices.contains(where:{$0.identifier==p.identifier}) else{return}
+        guard c===central,peripheral==nil,devices.count<64,advertisementData[CBAdvertisementDataIsConnectable] as? Bool != false,!devices.contains(where:{$0.identifier==p.identifier}) else{return}
         if let target=retryBLETarget,target != p.identifier {return}
-        devices.append(p)
+        let name=(advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
+        let advertised=(advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        let known=advertised.contains{BLEUART(rawValue:$0.uuidString) != nil}
+        let signal=RSSI.intValue == 127 ? "" : " · "+RSSI.stringValue+" dBm"
+        bleNames[p.identifier]=(name.isEmpty ? "Без имени" : String(name.prefix(40)))+signal
+        if known {devices.insert(p,at:0)} else {devices.append(p)}
         if retryBLETarget==p.identifier {retryBLETarget=nil;pair(p)}
     }
     func pair(_ p:CBPeripheral){
@@ -376,33 +390,53 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
         p.delegate=self;central?.connect(p)
     }
     func centralManager(_ c:CBCentralManager,didConnect p:CBPeripheral){
-        if c===central,p===peripheral{p.discoverServices([CBUUID(string:nordic),CBUUID(string:"FFE0"),CBUUID(string:"FFF0")])}
+        if c===central,p===peripheral{p.discoverServices(BLEUART.allCases.map{CBUUID(string:$0.rawValue)})}
     }
-    func centralManager(_ c:CBCentralManager,didFailToConnect p:CBPeripheral,error:Error?){if p===peripheral{stop("Нет соединения BLE")}}
-    func centralManager(_ c:CBCentralManager,didDisconnectPeripheral p:CBPeripheral,error:Error?){if p===peripheral{stop("BLE отключён")}}
+    func centralManager(_ c:CBCentralManager,didFailToConnect p:CBPeripheral,error:Error?){if c===central,p===peripheral{stop("Нет соединения BLE")}}
+    func centralManager(_ c:CBCentralManager,didDisconnectPeripheral p:CBPeripheral,error:Error?){if c===central,p===peripheral{stop("BLE отключён")}}
     func peripheral(_ p:CBPeripheral,didDiscoverServices error:Error?){
-        guard p===peripheral else{return}
-        guard error==nil,let service=p.services?.first else {stop("Нет поддерживаемого BLE-сервиса");return}
+        guard p===peripheral,inspecting==nil,tx==nil else{return}
+        guard error==nil else{stop("Ошибка получения сервисов BLE");return}
+        bleServices=(p.services ?? []).filter{BLEUART(rawValue:$0.uuid.uuidString) != nil}
+        inspectNext(p)
+    }
+    private func inspectNext(_ p:CBPeripheral){
+        guard !bleServices.isEmpty else{stop("Не найден канал FFE0, FFF0 или Nordic UART. Проверь тип адаптера.");return}
+        let service=bleServices.removeFirst()
+        inspecting=service
         p.discoverCharacteristics(nil,for:service)
     }
     func peripheral(_ p:CBPeripheral,didDiscoverCharacteristicsFor service:CBService,error:Error?){
-        guard p===peripheral else{return}
-        guard error==nil else {stop("SafetyGuard: ошибка BLE-сервиса");return}
+        guard p===peripheral,service===inspecting else{return}
+        inspecting=nil
+        guard error==nil else{stop("Ошибка чтения характеристик BLE");return}
         let cs=service.characteristics ?? []
-        let ids:(String,String)
-        switch service.uuid.uuidString{
-        case "FFE0":ids=("FFE1","FFE1")
-        case "FFF0":ids=("FFF2","FFF1")
-        default:ids=(nordic.replacingOccurrences(of:"0001-",with:"0002-"),nordic.replacingOccurrences(of:"0001-",with:"0003-"))
+        let ports:[(String,Bool,Bool)]=cs.map{ ch in
+            (ch.uuid.uuidString,ch.properties.contains(.write) || ch.properties.contains(.writeWithoutResponse),
+             ch.properties.contains(.notify) || ch.properties.contains(.indicate))
         }
-        guard let w=cs.first(where:{$0.uuid.uuidString==ids.0}),let r=cs.first(where:{$0.uuid.uuidString==ids.1}),
-              w.properties.contains(.write) || w.properties.contains(.writeWithoutResponse),
-              r.properties.contains(.notify) || r.properties.contains(.indicate) else {stop("Этот профиль BLE пока не поддержан");return}
-        tx=w;rx=r;p.setNotifyValue(true,for:r)
+        guard let uart=BLEUART(rawValue:service.uuid.uuidString),let (w,r)=uart.match(ports)
+        else{inspectNext(p);return}
+        tx=cs[w];rx=cs[r];bleServices=[]
+        bleProfile=bleTitle(p)+" · "+uart.title
+        status="Канал BLE найден. Команды ещё не отправлены."
+        record("BLE UART "+uart.title+" awaiting confirmation")
+        arm(45)
+    }
+    func confirmBLE(){
+        guard active,channel == .ble,!bleAuthorized,bleProfile != nil,
+              let p=peripheral,p.state == .connected,let r=rx,tx != nil else{return}
+        bleProfile=nil;bleAuthorized=true;status="Подписка на ответы BLE…";arm(8)
+        p.setNotifyValue(true,for:r)
     }
     func peripheral(_ p:CBPeripheral,didUpdateNotificationStateFor ch:CBCharacteristic,error:Error?){
         guard p===peripheral,ch===rx else{return}
-        if error==nil,ch.isNotifying {initialize()} else {stop("Нет уведомлений BLE")}
+        guard bleAuthorized,error==nil,ch.isNotifying else{stop("Нет уведомлений BLE");return}
+        guard !bleStarted else{return}
+        bleStarted=true;initialize()
+    }
+    func peripheral(_ p:CBPeripheral,didModifyServices invalidatedServices:[CBService]){
+        if p===peripheral {stop("Сервисы BLE изменились. Подключение закрыто.")}
     }
     func peripheral(_ p:CBPeripheral,didWriteValueFor ch:CBCharacteristic,error:Error?){
         if p===peripheral,error != nil{stop("Ошибка отправки BLE")}
@@ -773,7 +807,11 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
                 if let err=err,self?.session==key{self?.stop(err.localizedDescription)}
             })
         }else if let tx=tx {
-            peripheral?.writeValue(channel.encode(q),for:tx,type:tx.properties.contains(.write) ? .withResponse : .withoutResponse)
+            guard bleAuthorized,bleStarted,let p=peripheral,p.state == .connected,rx?.isNotifying==true else{stop("Канал BLE не подтверждён");return}
+            let mode:CBCharacteristicWriteType=tx.properties.contains(.write) ? .withResponse : .withoutResponse
+            let bytes=channel.encode(q)
+            guard bytes.count<=p.maximumWriteValueLength(for:mode),mode == .withResponse || p.canSendWriteWithoutResponse else{stop("Канал BLE занят или пакет слишком длинный");return}
+            p.writeValue(bytes,for:tx,type:mode)
         }
     }
     private let diagnosticQueue=DispatchQueue(label:"NX.DiagnosticDecode",qos:.userInitiated)

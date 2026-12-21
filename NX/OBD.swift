@@ -1115,3 +1115,23 @@ struct NXModuleScan {
         return true
     }
 }
+
+// Only named UART mappings. Never infer a writable channel from arbitrary properties.
+enum BLEUART: String, CaseIterable {
+    case ffe = "FFE0", fff = "FFF0", nordic = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+    var title:String { self == .nordic ? "Nordic UART" : rawValue }
+    var ports:(String,String) {
+        switch self {
+        case .ffe:return ("FFE1","FFE1")
+        case .fff:return ("FFF2","FFF1")
+        case .nordic:return ("6E400002-B5A3-F393-E0A9-E50E24DCCA9E","6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+        }
+    }
+    func match(_ channels:[(String,Bool,Bool)]) -> (Int,Int)? {
+        let (w,r)=ports
+        let a=channels.indices.filter{channels[$0].0==w}
+        let b=channels.indices.filter{channels[$0].0==r}
+        guard a.count==1,b.count==1,channels[a[0]].1,channels[b[0]].2 else{return nil}
+        return (a[0],b[0])
+    }
+}
