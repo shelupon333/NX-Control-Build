@@ -486,3 +486,15 @@ do {
         precondition(W.Conditions(voltage:voltage,speed:0,park:true,parkingBrake:true,age:2).satisfied)
     }
 }
+
+// Independent production transport allowlist: exact tokens only.
+do {
+    precondition(Sensor.all.allSatisfy { FirstConnectionGuard.permits($0.request) })
+    for q in ["04","08","0902","1003","1101","2701","2E123400","3101","3400","3600","3700","3E00","ATSH7E0","ATTP0","ATH1","2181","1902FF","NX1 12345678","010C\r04","010C\n"," 010C","010c",""] {
+        precondition(!FirstConnectionGuard.permits(q), "Unsafe command accepted: "+q)
+    }
+    precondition(FirstConnectionGuard.permits("ATTP6"))
+    precondition(FirstConnectionGuard.permits("03"))
+    precondition(FirstConnectionGuard.sessionLimit==120 && FirstConnectionGuard.minimumInterval==1)
+    print("First connection exact allowlist passed")
+}
