@@ -3,6 +3,7 @@
 extension Reader {
     func replay(port:UInt16) {
         begin()
+        replayExtended=true // Only this test-only loopback extension can enable extended replay.
         channel = .direct
         let socket=NWConnection(host:.ipv4(IPv4Address("127.0.0.1")!),port:NWEndpoint.Port(rawValue:port)!,using:.tcp)
         tcp=socket
