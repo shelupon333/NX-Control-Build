@@ -1,0 +1,33 @@
+name: NX Control iOS
+on:
+  workflow_dispatch:
+    inputs:
+      build_ipa:
+        description: 'Build unsigned IPA for vehicle testing'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh test.sh
+      - name: Compile for iPhone
+        if: ${{ inputs.build_ipa }}
+        run: |
+          xcodebuild -project NX.xcodeproj -target LexusControl -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/nx-out" build
+          mkdir Payload
+          cp -R "$RUNNER_TEMP/nx-out/LexusControl.app" Payload/
+          ditto -c -k --keepParent Payload NX-Control-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.build_ipa }}
+        with:
+          name: NX-Control-unsigned
+          path: NX-Control-unsigned.ipa
+          retention-days: 7
+          if-no-files-found: error
