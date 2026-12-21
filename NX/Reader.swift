@@ -273,11 +273,11 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
         adapterVersion="—";adapterProtocol="—";adapterVoltage=nil
         sessionProfile=vehicleProfile
         stability=StabilityEngine();blackBox=BlackBox();diagnosticJournal=[];lastJournalSave = -Double.infinity;record(isLab ? "TEST LAB session started" : "Session started")
-        sessionStarted=ProcessInfo.processInfo.systemUptime;voltageChecked = -Double.infinity
+        sessionStarted=ProcessInfo.processInfo.systemUptime;voltageChecked = -Double.infinity;sentAt=0
         watchdog=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in
             guard let self=self,self.active,!self.demo else{return}
             let now=ProcessInfo.processInfo.systemUptime
-            if now-self.sessionStarted >= SafetyGuard.sessionLimit {self.stop("SafetyGuard: лимит сессии");return}
+            if now-self.sessionStarted >= (self.firstConnectionOnly ? FirstConnectionGuard.sessionLimit : SafetyGuard.sessionLimit) {self.stop("SafetyGuard: лимит сессии");return}
             for id in Array(self.sampleTimes.keys) where now-(self.sampleTimes[id] ?? 0) >= SafetyGuard.sampleLifetime {
                 self.data[id]=nil;self.traces[id]=nil;self.sampleTimes[id]=nil
             }
@@ -309,6 +309,7 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
     }
     func connect(host:String,port:String,pin:String?=nil){
         guard !active else{return}
+        guard pin == nil else {status="SAFE: Android-мост пока отключён";return}
         guard let (local,n)=ELMChannel.address(host,port),let ip=IPv4Address(local),
               let endpoint=NWEndpoint.Port(rawValue:n) else {status="Проверь локальный IPv4 и порт от 1 до 65535";return}
         if let pin=pin, pin.count != 8 || !pin.allSatisfy({$0.isNumber && $0.isASCII}) {
@@ -422,6 +423,8 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
     private var waitingForHybrid=false
     private var nxStep:NXStep?
     private var nxBuffer=NXBatteryScan()
+    private var replayExtended = false
+    private var firstConnectionOnly:Bool { !lab && !replayExtended }
     private var directCAN=false
     private var initialMaskValid=false
     @Published private(set) var moduleReports=[NXModule:NXModuleScan]()
@@ -728,7 +731,9 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
 
     private func initialize(){
         setup=Array(ELMChannel.start.dropFirst()) + ["ATDPN"]
-        setup.insert("ATRV",at:setup.firstIndex(of:"0100") ?? 0)
+        if firstConnectionOnly {
+            setup=["ATE0","ATL0","ATH0","ATS1","ATRV","ATTP6","0100","ATDP","ATDPN"]
+        } else { setup.insert("ATRV",at:setup.firstIndex(of:"0100") ?? 0) }
         status="Проверяю ELM327…";send(ELMChannel.start[0])
     }
     private func send(_ q:String){
@@ -741,7 +746,18 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
             allowed=directCAN && !lab && channel != .relay &&
                 SafetyGuard.permitsNX(q,expected:step,hybrid:authorized)
         } else {
-            allowed=SafetyGuard.permits(q,relay:channel == .relay)
+            allowed=SafetyGuard.permits(q,relay:channel == .relay) || (firstConnectionOnly && q=="ATTP6")
+        }
+        if firstConnectionOnly {
+            let now=ProcessInfo.processInfo.systemUptime
+            guard FirstConnectionGuard.permits(q), channel != .relay,
+                  now-sessionStarted < FirstConnectionGuard.sessionLimit,
+                  sentAt == 0 || now-sentAt >= FirstConnectionGuard.minimumInterval-0.01 else {
+                stop("SAFE: команда или интервал заблокированы");return
+            }
+            if q.hasPrefix("0") {
+                guard now-voltageChecked < SafetyGuard.voltageInterval else {stop("SAFE: требуется проверка напряжения");return}
+            }
         }
         guard active, !demo, pending.isEmpty, allowed else {stop("SafetyGuard: запрос заблокирован");return}
         guard lab || tcp != nil || (peripheral?.state == .connected && tx != nil) else {stop("SafetyGuard: нет транспорта");return}
@@ -823,7 +839,7 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
             guard SafetyGuard.safeVoltage(raw) else {stop("SafetyGuard: напряжение вне допустимого диапазона",cause:.voltage);return}
             voltageChecked=ProcessInfo.processInfo.systemUptime
         }
-        if q=="ATTP0" {status="Ищу ЭБУ двигателя…"}
+        if q=="ATTP0" || q=="ATTP6" {status="Ищу ЭБУ двигателя…"}
         if q=="0100" {
             if let mask=mask {
                 initialMaskValid=true
@@ -835,7 +851,7 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
         }
         if !setup.isEmpty {
             let next=setup.removeFirst(), key=session
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){[weak self] in
+            DispatchQueue.main.asyncAfter(deadline:.now()+(firstConnectionOnly ? 1.0 : 0.5)){[weak self] in
                 guard let self=self,self.session==key else{return}
                 self.send(next)
             }
@@ -846,7 +862,8 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
             guard SafetyGuard.protocolMatches(adapterProtocol,number:n) else {stop("SafetyGuard: противоречивый протокол адаптера");return};guard lab || sessionProfile.accepts(protocolNumber:n) else {stop("Протокол не соответствует профилю автомобиля");return}
             record("Protocol "+String(n))
             can=n>=6
-            directCAN=n==6 && !lab && channel != .relay
+            if firstConnectionOnly && n != 6 {stop("SAFE: требуется CAN 11/500");return}
+            directCAN=n==6 && !lab && !firstConnectionOnly && channel != .relay
             if directCAN {
                 status="Определяю автомобиль и ЭБУ…"
                 queueNX(.voltage)
@@ -886,14 +903,14 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
     private func startPolling(){
         if !ready {
             guard !sensors.isEmpty else {stop("Не найдены поддерживаемые датчики");return}
-            status=(lab ? "TEST LAB · " : "На связи · ")+(can ? "CAN" : "K-Line")
+            status=(lab ? "TEST LAB · " : firstConnectionOnly ? "SAFE · Только чтение · " : "На связи · ")+(can ? "CAN" : "K-Line")
             ready=true
         }
         pollNext()
     }
     private func pollNext(){
         let key=session
-        DispatchQueue.main.asyncAfter(deadline:.now()+stability.delay(can:can)){[weak self] in
+        DispatchQueue.main.asyncAfter(deadline:.now()+max(firstConnectionOnly ? 1.0 : 0.0,stability.delay(can:can))){[weak self] in
             guard let self=self,self.session==key,self.ready else{return}
             let now=ProcessInfo.processInfo.systemUptime
             if now-self.sessionStarted >= SafetyGuard.sessionLimit {self.stop("SafetyGuard: лимит сессии");return}
@@ -917,7 +934,7 @@ final class Reader:NSObject,ObservableObject,CBCentralManagerDelegate,CBPeripher
     private func scheduleCapability(_ q:String){
         status="Ищу датчики · "+q
         let key=session
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){[weak self] in
+        DispatchQueue.main.asyncAfter(deadline:.now()+(firstConnectionOnly ? 1.0 : 0.5)){[weak self] in
             guard let self=self,self.session==key,self.active else{return}
             self.send(q)
         }
