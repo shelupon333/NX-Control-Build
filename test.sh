@@ -14,14 +14,9 @@ if [ "$(uname -s)" = Darwin ]; then
     swiftc NX/OBD.swift NX/Reader.swift Tests/Lab/main.swift -o "$dir/lab"
     cat NX/Reader.swift Tests/Replay/Transport.swift > "$dir/Reader.swift"
     swiftc NX/OBD.swift "$dir/Reader.swift" Tests/Replay/main.swift -o "$dir/replay"
-    python3 Tests/Replay/elm.py "$dir/replay" &
-    replay_pid=$!
+    # Timing-sensitive virtual ECU tests must not compete with simulator builds.
+    "$dir/lab"
+    python3 Tests/Replay/elm.py "$dir/replay"
     mkdir "$dir/simulator"
-    sh Tests/Simulator/run.sh "$dir/simulator" &
-    simulator_pid=$!
-    lab_status=0
-    "$dir/lab" || lab_status=$?
-    wait "$replay_pid" || lab_status=$?
-    wait "$simulator_pid" || lab_status=$?
-    exit "$lab_status"
+    sh Tests/Simulator/run.sh "$dir/simulator"
 fi
