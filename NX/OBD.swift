@@ -392,6 +392,16 @@ enum Glossary {
 
 
 // Fail closed: only exact, reviewed read-only requests and adapter setup.
+// Independent first-connection policy: exact commands, no arbitrary headers or UDS.
+enum FirstConnectionGuard {
+    static let commands:Set<String> = ["ATZ","ATE0","ATL0","ATH0","ATS1","ATTP6","ATRV","ATDP","ATDPN",
+        "0100","0120","0140","03","010C","010D","0105","0104","010F","0110","0111",
+        "0106","0107","0108","0109","010A","010B","010E","011F","0133","0142","0143","0149","015C","015E"]
+    static func permits(_ command:String)->Bool { commands.contains(command) }
+    static let sessionLimit:TimeInterval = 120
+    static let minimumInterval:TimeInterval = 1
+}
+
 enum SafetyGuard {
     
     // Virtual transaction policy only. No physical write command is authorized.
